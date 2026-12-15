@@ -195,6 +195,26 @@ programming was interrupted.
 existing pages keep their place at the start of `page_addr[]` (the newest valid page is found
 wherever it is). Do not remove pages: the newest data may live on a removed page.
 
+## When to choose this library
+
+This library stores **independent key/value records**. A different, equally valid design stores
+**one snapshot of a whole settings struct** per write. Both were run on the same simulator, flash
+(10 × 4 KB pages) and workload; the numbers are struct updates per erase of the most worn page
+(higher means longer flash life):
+
+| How the data changes | Snapshot design | This library |
+|---|---:|---:|
+| 8 fields, one changes per write | 844 | 1,626 |
+| 32 fields, one changes per write | 279 | 1,389 |
+| 8 fields, all change together | 844 | 204 |
+| 32 fields, all change together | 279 | 43 |
+
+- Choose **this library** when single settings change independently, values have different sizes,
+  or values are deleted: only the changed value is written.
+- Choose a **snapshot design** when the whole struct changes together, or when all fields must stay
+  consistent with each other: one record updates everything atomically. (Here each key is atomic,
+  but an update of several keys is not.)
+
 ## Limitations and next steps
 
 - Not thread-safe: call it from one context, or wrap it in a mutex.
