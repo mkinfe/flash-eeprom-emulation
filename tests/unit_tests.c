@@ -1,25 +1,42 @@
-/* Unit tests: API behaviour, page swap, persistence and recovery from damaged flash. */
+/* Unit tests: API behaviour, page swap, page ring, persistence and recovery from damaged flash. */
 #include <string.h>
 
 #include "ee/eeprom_emul.h"
 #include "sim_flash.h"
 #include "test_util.h"
 
-#define PAGE  2048u
-#define BASE  0x08000000u
+#define PAGE   2048u
+#define BASE   0x08000000u
+#define PAGES  12u
 
-static uint8_t g_mem[2u * PAGE];
+static uint8_t g_mem[PAGES * PAGE];
 static sim_flash_t g_sim;
 static ee_config_t g_cfg;
 static ee_t g_ee;
 
+/* Two pages configured the pre-ring way (page_count left at 0): checks compatibility. */
 static void setup(void)
 {
     sim_flash_init(&g_sim, g_mem, BASE, sizeof g_mem, PAGE, 1u);
+    (void)memset(&g_cfg, 0, sizeof g_cfg);
     g_cfg.flash = sim_flash_ops(&g_sim);
     g_cfg.page_addr[0] = BASE;
     g_cfg.page_addr[1] = BASE + PAGE;
     g_cfg.page_size = PAGE;
+    CHECK(ee_init(&g_ee, &g_cfg) == EE_OK);
+}
+
+/* A ring of n pages; descending = ring order opposite to the address order. */
+static void setup_ring(uint32_t n, int descending)
+{
+    sim_flash_init(&g_sim, g_mem, BASE, sizeof g_mem, PAGE, 1u);
+    (void)memset(&g_cfg, 0, sizeof g_cfg);
+    g_cfg.flash = sim_flash_ops(&g_sim);
+    for (uint32_t i = 0u; i < n; i++) {
+        g_cfg.page_addr[i] = BASE + (descending ? (n - 1u - i) : i) * PAGE;
+    }
+    g_cfg.page_size = PAGE;
+    g_cfg.page_count = n;
     CHECK(ee_init(&g_ee, &g_cfg) == EE_OK);
 }
 
@@ -264,6 +281,127 @@ static void test_bad_configuration(void)
     bad = g_cfg;
     bad.flash.erase_page = NULL;
     CHECK(ee_init(&g_ee, &bad) == EE_ERR_PARAM);
+    bad = g_cfg;
+    bad.page_count = 1u; /* a ring needs at least two pages */
+    CHECK(ee_init(&g_ee, &bad) == EE_ERR_PARAM);
+    bad = g_cfg;
+    bad.page_count = EE_MAX_PAGES + 1u;
+    CHECK(ee_init(&g_ee, &bad) == EE_ERR_PARAM);
+    bad = g_cfg;
+    bad.page_count = 4u;
+    bad.page_addr[2] = BASE + 2u * PAGE;
+    bad.page_addr[3] = BASE + 2u * PAGE + 8u; /* overlaps page 2 */
+    CHECK(ee_init(&g_ee, &bad) == EE_ERR_PARAM);
+    bad.page_addr[3] = BASE + 5u * PAGE + 4u; /* not unit aligned */
+    CHECK(ee_init(&g_ee, &bad) == EE_ERR_PARAM);
+}
+
+/* Writes that cause `swaps` page swaps; id 1 never changes, id 2 always does. */
+static void churn(uint32_t swaps, uint8_t *last, uint16_t len)
+{
+    uint8_t n = 0u;
+
+    while (g_ee.stats.gc_runs < swaps) {
+        fill(last, len, n++);
+        CHECK(ee_write(&g_ee, 2u, last, len) == EE_OK);
+    }
+}
+
+static void test_ring_spreads_erases_evenly(void)
+{
+    const uint32_t n = 10u;
+    uint8_t keep[24];
+    uint8_t v[48];
+    uint32_t lo = 0xFFFFFFFFu;
+    uint32_t hi = 0u;
+
+    setup_ring(n, 0);
+    fill(keep, sizeof keep, 0x31u);
+    CHECK(ee_write(&g_ee, 1u, keep, sizeof keep) == EE_OK);
+    churn(5u * n, v, sizeof v); /* five full turns of the ring */
+    for (uint32_t p = 0u; p < n; p++) {
+        lo = (g_sim.erases[p] < lo) ? g_sim.erases[p] : lo;
+        hi = (g_sim.erases[p] > hi) ? g_sim.erases[p] : hi;
+    }
+    CHECK(lo >= 4u);       /* every page took its share ... */
+    CHECK((hi - lo) <= 1u); /* ... and no page more than one erase ahead */
+    CHECK(g_sim.erases[n] == 0u); /* pages outside the ring are never touched */
+    CHECK(g_ee.active == (uint8_t)(g_ee.stats.gc_runs % n));
+    reboot(); /* many pages are valid now: the highest generation must win */
+    CHECK(value_is(1u, keep, sizeof keep));
+    CHECK(value_is(2u, v, sizeof v));
+    CHECK(g_ee.active == (uint8_t)((5u * n) % n));
+    CHECK(g_sim.write_once_violations == 0u);
+}
+
+static void test_ring_order_is_the_array_order(void)
+{
+    uint8_t v[48];
+
+    setup_ring(6u, 1); /* page_addr[] in descending address order */
+    churn(14u, v, sizeof v);
+    reboot();
+    CHECK(value_is(2u, v, sizeof v));
+    CHECK(g_ee.active == (uint8_t)(14u % 6u));
+    CHECK(g_cfg.page_addr[g_ee.active] == BASE + (6u - 1u - 2u) * PAGE);
+    CHECK(g_sim.write_once_violations == 0u);
+}
+
+static void test_two_page_data_mounts_in_a_larger_ring(void)
+{
+    uint8_t keep[16];
+    uint8_t v[48];
+
+    setup(); /* written by the two-page configuration */
+    fill(keep, sizeof keep, 0x44u);
+    CHECK(ee_write(&g_ee, 1u, keep, sizeof keep) == EE_OK);
+    churn(3u, v, sizeof v);
+    for (uint32_t i = 2u; i < 8u; i++) {
+        g_cfg.page_addr[i] = BASE + i * PAGE;
+    }
+    g_cfg.page_count = 8u; /* same first two pages, six more added */
+    reboot();
+    CHECK(value_is(1u, keep, sizeof keep));
+    CHECK(value_is(2u, v, sizeof v));
+    churn(g_ee.stats.gc_runs + 8u, v, sizeof v); /* new pages join the ring */
+    CHECK(g_sim.erases[7] == 0u); /* page 7 was blank: used without an erase */
+    reboot();
+    CHECK(value_is(1u, keep, sizeof keep));
+    CHECK(value_is(2u, v, sizeof v));
+    CHECK(g_sim.write_once_violations == 0u);
+}
+
+static void test_power_cut_in_ring_swap_keeps_values(void)
+{
+    uint8_t keep[16];
+    uint8_t v[48];
+    uint8_t w[48];
+    uint32_t cuts = 0u;
+
+    setup_ring(4u, 0);
+    fill(keep, sizeof keep, 0x55u);
+    CHECK(ee_write(&g_ee, 1u, keep, sizeof keep) == EE_OK);
+    churn(6u, v, sizeof v); /* the ring wrapped: the next target page holds old valid data */
+    for (uint32_t ops = 0u; ops < 24u; ops++) {
+        uint8_t seed = (uint8_t)(ops * 9u);
+        while (ee_free_space(&g_ee) >= (16u + sizeof w)) {
+            fill(v, sizeof v, seed++);
+            CHECK(ee_write(&g_ee, 2u, v, sizeof v) == EE_OK); /* fill the page: the next write must swap */
+        }
+        fill(w, sizeof w, (uint8_t)(seed + 100u));
+        sim_flash_arm_cut(&g_sim, (int32_t)ops); /* cut at step `ops` of the swap: erase, copies, VALID */
+        (void)ee_write(&g_ee, 2u, w, sizeof w);
+        cuts += g_sim.power_lost ? 1u : 0u;
+        sim_flash_power_restore(&g_sim);
+        reboot();
+        CHECK(value_is(1u, keep, sizeof keep));
+        CHECK(value_is(2u, v, sizeof v) || value_is(2u, w, sizeof w));
+        if (value_is(2u, w, sizeof w)) {
+            (void)memcpy(v, w, sizeof v);
+        }
+    }
+    CHECK(cuts > 10u);
+    CHECK(g_sim.write_once_violations == 0u);
 }
 
 int main(void)
@@ -283,6 +421,10 @@ int main(void)
     RUN(test_damaged_tail_forces_page_swap);
     RUN(test_corrupted_value_reports_crc_error);
     RUN(test_bad_configuration);
+    RUN(test_ring_spreads_erases_evenly);
+    RUN(test_ring_order_is_the_array_order);
+    RUN(test_two_page_data_mounts_in_a_larger_ring);
+    RUN(test_power_cut_in_ring_swap_keeps_values);
     (void)printf("\n%d checks, %d failed\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
 }

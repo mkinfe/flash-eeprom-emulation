@@ -6,7 +6,7 @@
  *   - the id being written must hold its old value or its new value, never anything else;
  *   - every other id must be unchanged.
  *
- * Usage: powercut_stress [operations] [seed]
+ * Usage: powercut_stress [operations] [seed] [pages]   (pages: 2..SIM_MAX_PAGES, default 2)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +26,7 @@ typedef struct {
     uint8_t data[MAX_LEN];
 } model_t;
 
-static uint8_t g_mem[2u * PAGE];
+static uint8_t g_mem[SIM_MAX_PAGES * PAGE];
 static sim_flash_t g_sim;
 static ee_config_t g_cfg;
 static ee_t g_ee;
@@ -60,6 +60,10 @@ int main(int argc, char **argv)
 {
     const unsigned long ops = (argc > 1) ? strtoul(argv[1], NULL, 10) : 100000ul;
     const uint32_t seed = (argc > 2) ? (uint32_t)strtoul(argv[2], NULL, 10) : 1u;
+    const uint32_t pages = (argc > 3) ? (uint32_t)strtoul(argv[3], NULL, 10) : 2u;
+    uint32_t erases = 0u;
+    uint32_t erases_min = 0xFFFFFFFFu;
+    uint32_t erases_max = 0u;
     unsigned long cuts = 0ul;
     unsigned long cuts_in_swap = 0ul;
     unsigned long cuts_in_erase = 0ul;
@@ -69,12 +73,18 @@ int main(int argc, char **argv)
     unsigned long gc_total = 0ul;
     unsigned long erase_total = 0ul;
 
+    if ((pages < 2u) || (pages > SIM_MAX_PAGES) || (pages > EE_MAX_PAGES)) {
+        (void)printf("pages must be 2..%u\n", (unsigned)((SIM_MAX_PAGES < EE_MAX_PAGES) ? SIM_MAX_PAGES : EE_MAX_PAGES));
+        return 1;
+    }
     g_rng = seed;
-    sim_flash_init(&g_sim, g_mem, BASE, sizeof g_mem, PAGE, seed);
+    sim_flash_init(&g_sim, g_mem, BASE, pages * PAGE, PAGE, seed);
     g_cfg.flash = sim_flash_ops(&g_sim);
-    g_cfg.page_addr[0] = BASE;
-    g_cfg.page_addr[1] = BASE + PAGE;
+    for (uint32_t p = 0u; p < pages; p++) {
+        g_cfg.page_addr[p] = BASE + p * PAGE;
+    }
     g_cfg.page_size = PAGE;
+    g_cfg.page_count = pages;
     if (ee_init(&g_ee, &g_cfg) != EE_OK) {
         (void)printf("init failed\n");
         return 1;
@@ -106,7 +116,7 @@ int main(int argc, char **argv)
 
         if (g_sim.power_lost) {
             cuts++;
-            /* A page swap writes only the other page; an append writes the active page. */
+            /* A page swap writes only the next page of the ring; an append writes the active page. */
             cuts_in_swap += ((g_sim.last_cut_addr - active_base) >= PAGE) ? 1ul : 0ul;
             cuts_in_erase += g_sim.last_cut_in_erase ? 1ul : 0ul;
             gc_total += g_ee.stats.gc_runs;
@@ -172,13 +182,20 @@ int main(int argc, char **argv)
         (void)printf("FAIL: %u program(s) on a non-erased unit\n", g_sim.write_once_violations);
         return 1;
     }
-    (void)printf("operations        : %lu (writes %lu, deletes %lu, seed %u)\n", ops, writes, deletes, seed);
+    for (uint32_t p = 0u; p < pages; p++) {
+        erases += g_sim.erases[p];
+        erases_min = (g_sim.erases[p] < erases_min) ? g_sim.erases[p] : erases_min;
+        erases_max = (g_sim.erases[p] > erases_max) ? g_sim.erases[p] : erases_max;
+    }
+    (void)printf("operations        : %lu (writes %lu, deletes %lu, seed %u, pages %u)\n", ops, writes, deletes, seed, pages);
     (void)printf("power cuts        : %lu (in page swap %lu, of them in erase %lu; interrupted op completed %lu)\n",
                  cuts, cuts_in_swap, cuts_in_erase, new_after_cut);
     (void)printf("page swaps        : %lu\n", gc_total);
-    (void)printf("page erases       : %lu counted by the library, %u done by the flash (page 0: %u, page 1: %u)\n",
-                 erase_total, g_sim.erases[0] + g_sim.erases[1], g_sim.erases[0], g_sim.erases[1]);
-    (void)printf("writes per erase  : %.1f\n", (double)(writes + deletes) / (double)(g_sim.erases[0] + g_sim.erases[1] + 1u));
+    (void)printf("page erases       : %lu counted by the library, %u done by the flash\n", erase_total, erases);
+    (void)printf("erases per page   : min %u, max %u (the most worn page decides the lifetime)\n", erases_min,
+                 erases_max);
+    (void)printf("writes per erase  : %.1f overall, %.1f per erase of the most worn page\n",
+                 (double)(writes + deletes) / (double)(erases + 1u), (double)(writes + deletes) / (double)(erases_max + 1u));
     (void)printf("result            : PASS - no lost or mixed values, no write-once violation\n");
     return 0;
 }

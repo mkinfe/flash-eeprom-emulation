@@ -2,9 +2,13 @@
  * @file    ee_port_stm32l4.c
  * @brief   Example flash driver for STM32L4 (e.g. NUCLEO-L476RG) using the ST HAL.
  *
- * Not part of the host build. Uses the last two 2 KB pages of a 1 MB device; reserve them in
- * the linker script so the application never places code there. STM32L4 programs 64-bit
- * double words once per erase, which matches EE_UNIT_SIZE = 8.
+ * Not part of the host build. Uses a ring of the last EE_PAGE_COUNT 2 KB pages of a 1 MB device
+ * (10 pages = 20 KB here); reserve them in the linker script so the application never places
+ * code there. More pages spread the erases: each page is erased once per EE_PAGE_COUNT page
+ * swaps. STM32L4 programs 64-bit double words once per erase, which matches EE_UNIT_SIZE = 8.
+ *
+ * Other devices: change EE_PAGE_SIZE / EE_FIRST_PAGE_ADDR (e.g. 4 KB pages: EE_PAGE_SIZE 4096u)
+ * and the erase call; any page list works as long as the pages do not overlap.
  *
  * Note: reading a double word whose programming was interrupted by a power cut can raise an
  * ECC double-error (ECCD) NMI on STM32L4. A production port handles it in NMI_Handler: clear
@@ -15,8 +19,10 @@
 #include "ee/eeprom_emul.h"
 #include "stm32l4xx_hal.h"
 
-#define EE_PAGE0_ADDR 0x080FF000u /* bank 2, page 254 */
-#define EE_PAGE1_ADDR 0x080FF800u /* bank 2, page 255 */
+#define EE_PAGE_SIZE       2048u
+#define EE_PAGE_COUNT      10u                                  /* 2..EE_MAX_PAGES */
+#define EE_FIRST_PAGE_ADDR 0x080FB000u                          /* bank 2, page 246 */
+#define EE_PAGE_ADDR(n)    (EE_FIRST_PAGE_ADDR + ((n) * EE_PAGE_SIZE)) /* ... page 255 */
 
 static ee_status_t l4_read(void *ctx, uint32_t addr, void *dst, uint32_t len)
 {
@@ -65,8 +71,10 @@ static ee_status_t l4_erase_page(void *ctx, uint32_t addr)
 
 const ee_config_t ee_stm32l4_config = {
     .flash = { l4_read, l4_program, l4_erase_page, NULL },
-    .page_addr = { EE_PAGE0_ADDR, EE_PAGE1_ADDR },
-    .page_size = 2048u,
+    .page_addr = { EE_PAGE_ADDR(0u), EE_PAGE_ADDR(1u), EE_PAGE_ADDR(2u), EE_PAGE_ADDR(3u), EE_PAGE_ADDR(4u),
+                   EE_PAGE_ADDR(5u), EE_PAGE_ADDR(6u), EE_PAGE_ADDR(7u), EE_PAGE_ADDR(8u), EE_PAGE_ADDR(9u) },
+    .page_size = EE_PAGE_SIZE,
+    .page_count = EE_PAGE_COUNT,
 };
 
 /* Usage:

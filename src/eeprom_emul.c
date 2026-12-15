@@ -14,13 +14,18 @@
  *   data_crc covers id, len and data; hdr_crc covers the first 6 header bytes.
  *
  * Power-loss rules:
- *   - A page is used only after its VALID unit is written; of two valid pages the higher
+ *   - A page is used only after its VALID unit is written; of the valid pages the highest
  *     generation wins, so a swap takes effect in one unit write.
  *   - A record counts only when its commit unit matches exactly. An interrupted program
  *     leaves some bits uncleared, so a half-written commit unit never matches - unlike a
  *     CRC, which a half-written data unit can pass by chance (1 in 65536).
  *   - The header is written first so the log can always be walked: an interrupted header
  *     write ends the log and forces a page swap; an uncommitted record is skipped.
+ *
+ * Wear levelling: the pages form a ring. A swap always moves to the next page after the
+ * active one, so every page is erased once per page_count swaps. Older pages keep their
+ * valid marks until the ring comes back to them; they are never chosen because the active
+ * page always has the highest generation.
  */
 #include "ee/eeprom_emul.h"
 
@@ -384,12 +389,12 @@ static ee_status_t page_scan(ee_t *ee)
 
 /* ------------------------------------------------------------------ garbage collection */
 
-/* Copy the latest value of every id except new_id into the other page, add new_id's value
- * (len 0 = deleted), then commit the page with its VALID unit. The old page stays valid
- * (lower generation) until the next swap erases it. */
+/* Copy the latest value of every id except new_id into the next page of the ring, add
+ * new_id's value (len 0 = deleted), then commit the page with its VALID unit. The old page
+ * stays valid (lower generation) until the ring comes back to it. */
 static ee_status_t page_swap(ee_t *ee, uint16_t new_id, const uint8_t *new_data, uint16_t new_len)
 {
-    const uint8_t dst = (uint8_t)(ee->active ^ 1u);
+    const uint8_t dst = (uint8_t)(((uint32_t)ee->active + 1u) % ee->cfg.page_count);
     const uint32_t generation = ee->generation + 1u;
     ee_index_entry_t next[EE_MAX_KEYS];
     uint32_t count = 0u;
@@ -473,10 +478,10 @@ static ee_status_t record_store(ee_t *ee, uint16_t id, const uint8_t *data, uint
 
 static ee_status_t format(ee_t *ee)
 {
-    ee_status_t st = page_erase(ee, 0u);
+    ee_status_t st = EE_OK;
 
-    if (st == EE_OK) {
-        st = page_erase(ee, 1u);
+    for (uint32_t p = 0u; (st == EE_OK) && (p < ee->cfg.page_count); p++) {
+        st = page_erase(ee, (uint8_t)p);
     }
     if (st == EE_OK) {
         st = page_mark(ee, 0u, EE_OFF_RECEIVE, EE_MAGIC_RECEIVE, 1u);
@@ -492,46 +497,57 @@ static ee_status_t format(ee_t *ee)
     return st;
 }
 
+/* Pages must be unit-aligned and must not overlap; the ring order is the array order. */
 static bool config_valid(const ee_config_t *cfg)
 {
-    const uint32_t a = cfg->page_addr[0];
-    const uint32_t b = cfg->page_addr[1];
-    const uint32_t gap = (a > b) ? (a - b) : (b - a);
-
-    return (cfg->flash.read != NULL) && (cfg->flash.program != NULL) && (cfg->flash.erase_page != NULL) &&
-           ((cfg->page_size % EE_UNIT_SIZE) == 0u) &&
-           (cfg->page_size >= (EE_OFF_FIRST_RECORD + record_size((uint16_t)EE_MAX_DATA))) && (gap >= cfg->page_size) &&
-           ((a % EE_UNIT_SIZE) == 0u) && ((b % EE_UNIT_SIZE) == 0u);
+    if ((cfg->flash.read == NULL) || (cfg->flash.program == NULL) || (cfg->flash.erase_page == NULL) ||
+        ((cfg->page_size % EE_UNIT_SIZE) != 0u) ||
+        (cfg->page_size < (EE_OFF_FIRST_RECORD + record_size((uint16_t)EE_MAX_DATA))) || (cfg->page_count < 2u) ||
+        (cfg->page_count > EE_MAX_PAGES)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < cfg->page_count; i++) {
+        const uint32_t a = cfg->page_addr[i];
+        if ((a % EE_UNIT_SIZE) != 0u) {
+            return false;
+        }
+        for (uint32_t j = i + 1u; j < cfg->page_count; j++) {
+            const uint32_t b = cfg->page_addr[j];
+            if (((a > b) ? (a - b) : (b - a)) < cfg->page_size) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ public API */
 
 ee_status_t ee_init(ee_t *ee, const ee_config_t *cfg)
 {
-    uint32_t gen0 = 0u;
-    uint32_t gen1 = 0u;
-    bool valid0;
-    bool valid1;
+    bool found = false;
     ee_status_t st;
 
     if ((ee == NULL) || (cfg == NULL)) {
         return EE_ERR_PARAM;
     }
     (void)memset(ee, 0, sizeof *ee);
-    if (!config_valid(cfg)) {
+    ee->cfg = *cfg;
+    if (ee->cfg.page_count == 0u) {
+        ee->cfg.page_count = 2u; /* configurations written for the two-page version */
+    }
+    if (!config_valid(&ee->cfg)) {
         return EE_ERR_PARAM;
     }
-    ee->cfg = *cfg;
-    valid0 = page_is_valid(ee, 0u, &gen0);
-    valid1 = page_is_valid(ee, 1u, &gen1);
-    if (!valid0 && !valid1) {
-        st = format(ee);
+    for (uint32_t p = 0u; p < ee->cfg.page_count; p++) {
+        uint32_t gen = 0u;
+        if (page_is_valid(ee, (uint8_t)p, &gen) && (!found || (gen > ee->generation))) {
+            found = true;
+            ee->active = (uint8_t)p;
+            ee->generation = gen;
+        }
     }
-    else {
-        ee->active = (valid1 && (!valid0 || (gen1 > gen0))) ? 1u : 0u;
-        ee->generation = (ee->active == 1u) ? gen1 : gen0;
-        st = page_scan(ee);
-    }
+    st = found ? page_scan(ee) : format(ee);
     ee->initialised = (st == EE_OK);
     return st;
 }

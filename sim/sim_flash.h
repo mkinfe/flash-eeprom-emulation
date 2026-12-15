@@ -17,7 +17,7 @@
 
 #include "ee/eeprom_emul.h"
 
-#define SIM_MAX_PAGES 8u
+#define SIM_MAX_PAGES 32u
 
 typedef struct {
     uint8_t *mem;

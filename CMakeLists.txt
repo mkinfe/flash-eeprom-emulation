@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(flash_eeprom_emulation VERSION 1.0.0 LANGUAGES C)
+project(flash_eeprom_emulation VERSION 1.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -46,4 +46,6 @@ if(EE_BUILD_TESTS)
     add_test(NAME powercut_stress_seed1 COMMAND powercut_stress 100000 1)
     add_test(NAME powercut_stress_seed2 COMMAND powercut_stress 100000 2)
     add_test(NAME powercut_stress_seed3 COMMAND powercut_stress 100000 3)
+    add_test(NAME powercut_stress_ring10_seed1 COMMAND powercut_stress 100000 1 10)
+    add_test(NAME powercut_stress_ring16_seed2 COMMAND powercut_stress 100000 2 16)
 endif()

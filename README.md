@@ -12,7 +12,8 @@ simulator that cuts the power in the middle of programs and erases to prove the 
 ## Features
 
 - Key/value API: `ee_write`, `ee_read`, `ee_delete` (ids 0x0000–0xFFFE, values 1–256 bytes)
-- Two-page log with garbage collection; one page erase per swap, blank pages are never re-erased
+- **Wear levelling over a ring of 2–16 pages** (`EE_MAX_PAGES`, up to 255): every page is
+  erased equally often, so N pages last N/2 times longer than two; blank pages are never re-erased
 - Atomic updates: each record ends with a **commit unit** that must match exactly
 - Unchanged values are not written again (saves flash endurance)
 - CRC-16 on every record to detect data that changed after it was written
@@ -41,8 +42,24 @@ void settings_example(const ee_config_t *flash_cfg)
 }
 ```
 
-The flash driver is three functions plus two page addresses — see
+The flash driver is three functions plus the page addresses — see
 [`examples/stm32l4/ee_port_stm32l4.c`](examples/stm32l4/ee_port_stm32l4.c).
+
+### Using more pages for wear levelling
+
+```c
+const ee_config_t cfg = {
+    .flash      = { my_read, my_program, my_erase_page, NULL },
+    .page_addr  = { 0x080FB000u, 0x080FB800u, 0x080FC000u, 0x080FC800u, 0x080FD000u,
+                    0x080FD800u, 0x080FE000u, 0x080FE800u, 0x080FF000u, 0x080FF800u },
+    .page_size  = 2048u,
+    .page_count = 10u,      /* 2..EE_MAX_PAGES; 0 = 2 pages (older configurations) */
+};
+```
+
+The pages are used as a ring in array order; they do not have to be contiguous, only
+unit-aligned and non-overlapping. More pages do **not** add capacity — all live values must
+still fit one page — they spread the erases over more flash.
 
 ## Design
 
@@ -61,13 +78,19 @@ flowchart LR
 - **Write:** append a record to the active page: header → data → commit unit (written last).
 - **Read:** a RAM index (id → offset) built at `ee_init` points to the latest committed record;
   the CRC is checked on every read.
-- **Page swap (garbage collection):** when the active page is full, the other page is erased
-  (only if not blank), marked RECEIVE with `generation + 1`, the latest value of every id is
-  copied, the new value is added, and the page is marked VALID. That single unit write is the
-  commit point of the swap. The old page stays as it is until the next swap needs it.
-- **Mount:** of the pages with a valid RECEIVE + VALID pair the higher generation wins; its
+- **Page swap (garbage collection):** when the active page is full, the **next page of the
+  ring** is erased (only if not blank), marked RECEIVE with `generation + 1`, the latest value
+  of every id is copied, the new value is added, and the page is marked VALID. That single unit
+  write is the commit point of the swap. Older pages stay as they are until the ring comes back
+  to them, so each page is erased once per `page_count` swaps.
+- **Mount:** of all pages with a valid RECEIVE + VALID pair the highest generation wins; its
   log is scanned, uncommitted records are skipped, a damaged header ends the log and forces a
   swap on the next write.
+
+```mermaid
+flowchart LR
+    P0["page 0"] --> P1["page 1"] --> P2["page 2"] --> Pd["..."] --> Pn["page N-1"] --> P0
+```
 
 ```mermaid
 stateDiagram-v2
@@ -75,8 +98,8 @@ stateDiagram-v2
     Erased --> Receiving: write RECEIVE unit (gen+1)
     Receiving --> Valid: copies done, write VALID unit
     Receiving --> Erased: power cut → ignored, erased at next swap
-    Valid --> Stale: other page becomes Valid with higher generation
-    Stale --> Erased: erased at the start of the next swap
+    Valid --> Stale: next page of the ring becomes Valid with a higher generation
+    Stale --> Erased: erased when the ring comes back to it
 ```
 
 More detail and the reasoning behind each choice: [docs/DESIGN.md](docs/DESIGN.md).
@@ -110,18 +133,42 @@ id is compared with a RAM model.
 | 2026 | 1,000,000 | 70,923 | 11,198 | 690 | 54,347 | pass |
 | 777 | 5,000,000 | 353,440 | 55,738 | 3,505 | 271,565 | pass |
 
-No lost or mixed value and no second program of a unit in 10 million operations and ~707,000
-power cuts. 15 unit tests (328 checks) cover the API, page swaps, full page, full key table,
-damaged log tail, interrupted commit and corrupted data.
+The same test on a ring of pages (`powercut_stress <ops> <seed> <pages>`):
+
+| Seed | Pages | Operations | Power cuts | Page swaps | Erases of the most worn page | vs. 2 pages | Result |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 42 | 2 | 1,000,000 | 70,927 | 54,368 | 32,494 | 1× | pass |
+| 42 | 10 | 1,000,000 | 70,927 | 54,368 | 6,552 | 5.0× fewer | pass |
+| 7 | 10 | 1,000,000 | 70,834 | 54,554 | 6,527 | 5.0× fewer | pass |
+| 1234 | 16 | 1,000,000 | 70,975 | 54,233 | 4,089 | 7.9× fewer | pass |
+| 777 | 10 | 5,000,000 | 353,440 | 271,565 | 32,509 | — | pass |
+
+The 2-page run is identical to the table above: the ring changes nothing for existing
+configurations.
+
+No lost or mixed value and no second program of a unit in 18 million operations and ~1.27
+million power cuts. 19 unit tests (3,220 checks) cover the API, page swaps, the page ring
+(even wear, ring order, adding pages to existing data, power cuts inside ring swaps), full page,
+full key table, damaged log tail, interrupted commit and corrupted data.
 
 ## Endurance
 
-Each page swap costs one erase. Writes per swap ≈ `(page_size − 16 − live_bytes) / record_size`,
-where `record_size = 16 + value length rounded up to 8`.
+Each page swap costs one erase, and the ring spreads the swaps evenly over the pages. Writes
+per swap ≈ `(page_size − 16 − live_bytes) / record_size`, where
+`record_size = 16 + value length rounded up to 8`.
+
+Lifetime ≈ `page_count × erase_cycles × writes_per_swap`.
 
 Example: 2 KB pages, 8 values of 16 bytes (record 32 B, live data 256 B) → about 55 writes per
-swap. With two pages of 10,000 erase cycles (check your device datasheet) that is about
-20,000 × 55 ≈ **1.1 million writes**. Fewer or smaller live values give more writes per erase.
+swap. With 10,000 erase cycles per page (check your device datasheet):
+
+| Pages | Flash used | Writes over the lifetime |
+|---:|---:|---:|
+| 2 | 4 KB | 2 × 10,000 × 55 ≈ **1.1 million** |
+| 10 | 20 KB | 10 × 10,000 × 55 ≈ **5.5 million** |
+| 16 | 32 KB | 16 × 10,000 × 55 ≈ **8.8 million** |
+
+Fewer or smaller live values give more writes per erase.
 
 ## Build and test
 
@@ -130,23 +177,30 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ctest --test-dir build --output-on-failure
 ./build/powercut_stress 1000000 42        # operations, seed
+./build/powercut_stress 1000000 42 10     # ... on a ring of 10 pages
 ```
 
-Options: `-DEE_SANITIZE=ON` (gcc/clang, Linux), `-DEE_MAX_KEYS=…` / `-DEE_MAX_DATA=…` through
-`CMAKE_C_FLAGS` to change the limits.
+Options: `-DEE_SANITIZE=ON` (gcc/clang, Linux), `-DEE_MAX_KEYS=…` / `-DEE_MAX_DATA=…` /
+`-DEE_MAX_PAGES=…` through `CMAKE_C_FLAGS` to change the limits.
 
 ## Porting
 
-Provide `read`, `program` (aligned, multiple of 8 bytes) and `erase_page` for two flash pages
-and pass them in `ee_config_t`. If your flash has a different program unit, change
-`EE_UNIT_SIZE`. The STM32L4 example also explains the ECC double-error NMI that a real port
-must handle when it reads a unit whose programming was interrupted.
+Provide `read`, `program` (aligned, multiple of 8 bytes) and `erase_page` for your flash
+pages and pass them with the page addresses and `page_count` in `ee_config_t`. If your flash has
+a different program unit, change `EE_UNIT_SIZE`. The STM32L4 example uses a ring of 10 pages and
+also explains the ECC double-error NMI that a real port must handle when it reads a unit whose
+programming was interrupted.
+
+**Changing the number of pages on a device in the field:** adding pages is safe as long as the
+existing pages keep their place at the start of `page_addr[]` (the newest valid page is found
+wherever it is). Do not remove pages: the newest data may live on a removed page.
 
 ## Limitations and next steps
 
 - Not thread-safe: call it from one context, or wrap it in a mutex.
-- All live values together must fit one page (`EE_ERR_FULL` otherwise).
-- Two pages only; more pages would spread wear further.
+- All live values together must fit one page (`EE_ERR_FULL` otherwise); more pages spread
+  wear but do not add capacity.
+- A page that fails to erase is not skipped yet: the write returns `EE_ERR_FLASH`.
 - The STM32L4 port is an example and still needs the ECC NMI handling and a hardware test.
 
 ## License

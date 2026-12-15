@@ -49,9 +49,33 @@ those units a second time, which ECC flash forbids. With the header first:
 ## Page states and generations
 
 A page is valid only with a correct RECEIVE unit (magic + generation) and VALID unit
-(magic + ~generation). After a swap both pages may be valid; the higher generation is newer.
-The old page is erased lazily at the start of the next swap, so a swap costs one erase, and a
-page that is already blank is not erased again.
+(magic + ~generation). Several pages can be valid at the same time; the highest generation is
+the newest. Old pages are erased lazily, when the ring reaches them again, so a swap costs one
+erase, and a page that is already blank is not erased again.
+
+## Wear levelling with a ring of pages
+
+Erases are the limited resource, and with two pages each page is erased on every second swap.
+With `page_count` pages the swaps walk a ring: the target is always the page after the active
+one, `(active + 1) % page_count`. Every page is therefore erased once per `page_count` swaps,
+and the most worn page — which decides the lifetime — gets `page_count / 2` times fewer erases
+than with two pages. The stress test confirms it: 10 pages, 5.0× fewer erases on the most worn
+page; 16 pages, 7.9×.
+
+Why the ring keeps the power-loss rules:
+
+- The new page always gets `generation + 1`, higher than every page in the flash, because the
+  active page holds the highest generation.
+- The target is never the active page (`page_count >= 2`), so the newest data is never erased.
+- A cut while the target is erased or filled leaves it without a VALID unit: mount ignores it
+  and still finds the active page; the next write targets the same page again.
+- Mount simply looks at all pages and takes the highest valid generation, so it does not need
+  to know where the ring stopped.
+
+Alternatives considered: choosing the page with the fewest erases needs erase counters stored
+in flash (with their own power-loss problem); the ring gives the same even wear with no extra
+state. A log spread over several pages (reclaiming only the oldest page) would add capacity and
+fewer copies per erase, but needs a more complex index; it is a possible next step.
 
 ## RAM index
 

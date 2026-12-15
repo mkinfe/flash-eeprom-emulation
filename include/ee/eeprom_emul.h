@@ -1,11 +1,12 @@
 /**
  * @file    eeprom_emul.h
- * @brief   Power-loss-safe EEPROM emulation on NOR flash (key/value records, two pages).
+ * @brief   Power-loss-safe EEPROM emulation on NOR flash (key/value records, ring of N pages).
  *
  * Values are stored as records (id, length, CRC, data) appended to the active flash page.
- * When the page is full, the latest value of every id is copied to the other page
- * (garbage collection) and that page becomes active. A power cut at any point leaves
- * every id with either its old or its new value - never a mix.
+ * When the page is full, the latest value of every id is copied to the next page of the ring
+ * (garbage collection) and that page becomes active, so erases are spread evenly over all
+ * pages. A power cut at any point leaves every id with either its old or its new value -
+ * never a mix.
  */
 #ifndef EE_EEPROM_EMUL_H
 #define EE_EEPROM_EMUL_H
@@ -25,6 +26,15 @@ extern "C" {
 /** Maximum value length in bytes. */
 #ifndef EE_MAX_DATA
 #define EE_MAX_DATA 256u
+#endif
+
+/** Maximum number of flash pages in the ring (2..255). */
+#ifndef EE_MAX_PAGES
+#define EE_MAX_PAGES 16u
+#endif
+
+#if (EE_MAX_PAGES < 2u) || (EE_MAX_PAGES > 255u)
+#error "EE_MAX_PAGES must be between 2 and 255"
 #endif
 
 /** Smallest programmable flash unit in bytes; each unit is programmed at most once per erase. */
@@ -55,8 +65,9 @@ typedef struct {
 
 typedef struct {
     ee_flash_ops_t flash;
-    uint32_t page_addr[2]; /**< Start address of the two flash pages (erase units). */
-    uint32_t page_size;    /**< Page size in bytes, multiple of EE_UNIT_SIZE. */
+    uint32_t page_addr[EE_MAX_PAGES]; /**< Start addresses of the flash pages (erase units), in ring order. */
+    uint32_t page_size;               /**< Page size in bytes, multiple of EE_UNIT_SIZE. */
+    uint32_t page_count;              /**< Pages used, 2..EE_MAX_PAGES; 0 means 2 (configurations before v1.1). */
 } ee_config_t;
 
 typedef struct {
@@ -78,8 +89,8 @@ typedef struct {
     ee_config_t cfg;
     bool initialised;
     bool needs_gc;         /**< A damaged tail was found: the next write swaps pages. */
-    uint8_t active;        /**< Index (0/1) of the active page. */
-    uint32_t generation;   /**< Increases with every page swap; the newer valid page wins. */
+    uint8_t active;        /**< Index of the active page in cfg.page_addr. */
+    uint32_t generation;   /**< Increases with every page swap; the valid page with the highest wins. */
     uint32_t write_offset; /**< Next free offset in the active page. */
     uint32_t key_count;
     ee_index_entry_t index[EE_MAX_KEYS];
@@ -87,10 +98,10 @@ typedef struct {
     ee_stats_t stats;
 } ee_t;
 
-/** Mount the emulation: selects the valid page, rebuilds the RAM index, formats blank flash. */
+/** Mount the emulation: selects the newest valid page, rebuilds the RAM index, formats blank flash. */
 ee_status_t ee_init(ee_t *ee, const ee_config_t *cfg);
 
-/** Erase both pages and start empty. */
+/** Erase all pages and start empty. */
 ee_status_t ee_format(ee_t *ee);
 
 /** Store a value (1..EE_MAX_DATA bytes); an unchanged value is not written again. */
